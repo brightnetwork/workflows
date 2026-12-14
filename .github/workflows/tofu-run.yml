@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       workspaces:
-        description: 'JSON map: workspace -> {"aws_account_id": "...", "working_directory": "."}'
+        description: 'JSON map: workspace -> {"aws_account_id": "...", "working_directory": ".", "var_file": "..."}'
         required: true
         type: string
       tofu_version:
@@ -16,6 +16,12 @@ on:
       TOFU_STATE_PASSPHRASE:
         description: "Pass by name from the caller; each job reads the value from its tf-<ws>* environment"
         required: true
+      TOFU_SECRET_VARS:
+        description: "Optional tfvars content (sensitive variables), from each job's tf-<ws>* environment"
+        required: false
+      TOFU_MODULES_SSH_KEY:
+        description: "Optional read-only SSH key for git@github.com module sources"
+        required: false
 
 permissions: {}
 
@@ -53,6 +59,7 @@ jobs:
             ws: .key,
             aws_account_id: .value.aws_account_id,
             working_directory: (.value.working_directory // "."),
+            var_file: (.value.var_file // ""),
             pr_plan: ($modes[.key] // "off")
           })' <<<"$WORKSPACES")
 
@@ -60,9 +67,10 @@ jobs:
             (.ws | test("^[a-z0-9-]{1,40}$") | not)
             or (.aws_account_id | type != "string" or (test("^[0-9]{12}$") | not))
             or (.working_directory | type != "string" or (test("^(\\.|[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*)$") | not))
+            or (.var_file | type != "string" or (. != "" and (test("^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*\\.tfvars$") | not)))
             or (.pr_plan | IN("off", "auto", "approval") | not)
           ) | .ws' <<<"$matrix" | paste -sd " " -)
-          [ -z "$invalid" ] || fail "Invalid workspace(s): $invalid. Need name ^[a-z0-9-]{1,40}\$, aws_account_id as 12-digit string, relative working_directory, pr_plan off|auto|approval"
+          [ -z "$invalid" ] || fail "Invalid workspace(s): $invalid. Need name ^[a-z0-9-]{1,40}\$, aws_account_id as 12-digit string, relative working_directory, var_file empty or a relative .tfvars path, pr_plan off|auto|approval"
 
           case "$GITHUB_EVENT_NAME" in
             pull_request)
@@ -102,6 +110,7 @@ jobs:
     env:
       WS: ${{ matrix.ws }}
       WORKING_DIRECTORY: ${{ matrix.working_directory }}
+      VAR_FILE: ${{ matrix.var_file }}
       RUN_PREFIX: runs/${{ matrix.ws }}/pr/${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - &prepare
@@ -139,6 +148,10 @@ jobs:
           )"
           export TF_IN_AUTOMATION=1 TF_INPUT=0
 
+          var_args=()
+          [ -z "$VAR_FILE" ] || var_args+=("-var-file=$VAR_FILE")
+          [ ! -s "$RUNNER_TEMP/secret.tfvars" ] || var_args+=("-var-file=$RUNNER_TEMP/secret.tfvars")
+
           tofu_init() {
             tofu init -no-color \
               -backend-config="bucket=$TOFU_STATE_BUCKET" \
@@ -164,6 +177,23 @@ jobs:
             fi
           }
           SCRIPT
+
+      - &secrets
+        name: "Secret variables and module access"
+        env:
+          TOFU_SECRET_VARS: ${{ secrets.TOFU_SECRET_VARS }}
+          TOFU_MODULES_SSH_KEY: ${{ secrets.TOFU_MODULES_SSH_KEY }}
+        run: |
+          umask 077
+          if [ -n "$TOFU_SECRET_VARS" ]; then
+            printf '%s\n' "$TOFU_SECRET_VARS" > "$RUNNER_TEMP/secret.tfvars"
+          fi
+          if [ -n "$TOFU_MODULES_SSH_KEY" ]; then
+            mkdir -p "$RUNNER_TEMP/ssh"
+            printf '%s\n' "$TOFU_MODULES_SSH_KEY" > "$RUNNER_TEMP/ssh/id"
+            echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/ssh/known_hosts"
+            echo "GIT_SSH_COMMAND=ssh -i $RUNNER_TEMP/ssh/id -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/ssh/known_hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
+          fi
 
       - name: "Checkout"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -194,7 +224,7 @@ jobs:
           source "$RUNNER_TEMP/tofu.sh"
           cd "$WORKING_DIRECTORY"
           tofu_init 2>&1 | tee "$RUNNER_TEMP/init.log"
-          tofu plan -no-color -lock=false -out="$RUNNER_TEMP/tfplan" 2>&1 | tee "$RUNNER_TEMP/plan.log"
+          tofu plan -no-color -lock=false "${var_args[@]}" -out="$RUNNER_TEMP/tfplan" 2>&1 | tee "$RUNNER_TEMP/plan.log"
           tofu show -no-color "$RUNNER_TEMP/tfplan" > "$RUNNER_TEMP/plan.txt"
 
       - name: "Upload run record"
@@ -291,10 +321,13 @@ jobs:
       WS: ${{ matrix.ws }}
       AWS_ACCOUNT_ID: ${{ matrix.aws_account_id }}
       WORKING_DIRECTORY: ${{ matrix.working_directory }}
+      VAR_FILE: ${{ matrix.var_file }}
       TOFU_VERSION: ${{ inputs.tofu_version }}
       RUN_PREFIX: runs/${{ matrix.ws }}/main/${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - *prepare
+
+      - *secrets
 
       - name: "Checkout"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -322,7 +355,7 @@ jobs:
           tofu_init 2>&1 | tee "$RUNNER_TEMP/init.log"
 
           rc=0
-          tofu plan -no-color -lock-timeout=5m -detailed-exitcode -out=tfplan 2>&1 | tee "$RUNNER_TEMP/plan.log" || rc=$?
+          tofu plan -no-color -lock-timeout=5m -detailed-exitcode "${var_args[@]}" -out=tfplan 2>&1 | tee "$RUNNER_TEMP/plan.log" || rc=$?
           case "$rc" in
             0) has_changes=false ;;
             2) has_changes=true ;;
