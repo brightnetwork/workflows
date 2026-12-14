@@ -403,7 +403,7 @@ jobs:
           apply=$(jq -sc 'map(select(.has_changes == "true")
             | select((.ws | test("^[a-z0-9-]+$"))
               and (.bundle_sha256 | test("^[0-9a-f]{64}$"))
-              and (.bundle_key | startswith("runs/" + .ws + "/main/")))
+              and (.ws as $ws | .bundle_key | startswith("runs/" + $ws + "/main/")))
             | {ws, aws_account_id, working_directory, bundle_key, bundle_sha256})' "${files[@]}")
           echo "apply=$apply" >> "$GITHUB_OUTPUT"
           jq . <<<"$apply"
