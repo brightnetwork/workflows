@@ -1,0 +1,488 @@
+name: "tofu-run"
+
+on:
+  workflow_call:
+    inputs:
+      workspaces:
+        description: 'JSON map: workspace -> {"aws_account_id": "...", "working_directory": "."}'
+        required: true
+        type: string
+      tofu_version:
+        description: "Exact OpenTofu version"
+        required: false
+        type: string
+        default: "1.13.11"
+    secrets:
+      TOFU_STATE_PASSPHRASE:
+        description: "Pass by name from the caller; each job reads the value from its tf-<ws>* environment"
+        required: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TOFU_STATE_BUCKET: brightnetwork-tofu-state
+  TOFU_STATE_REGION: eu-west-1
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      main: ${{ steps.matrix.outputs.main }}
+      pr: ${{ steps.matrix.outputs.pr }}
+    steps:
+      - name: "Build workspace matrix"
+        id: matrix
+        env:
+          WORKSPACES: ${{ inputs.workspaces }}
+          TOFU_PR_PLAN: ${{ vars.TOFU_PR_PLAN }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+
+          jq -e 'type == "object" and length > 0 and all(.[]; type == "object")' <<<"$WORKSPACES" >/dev/null \
+            || fail "inputs.workspaces must be a non-empty JSON object of objects"
+          modes=${TOFU_PR_PLAN:-"{}"}
+          jq -e 'type == "object"' <<<"$modes" >/dev/null \
+            || fail 'vars.TOFU_PR_PLAN must be a JSON object, e.g. {"tools":"off"}'
+
+          matrix=$(jq -c --argjson modes "$modes" 'to_entries | map({
+            ws: .key,
+            aws_account_id: .value.aws_account_id,
+            working_directory: (.value.working_directory // "."),
+            pr_plan: ($modes[.key] // "off")
+          })' <<<"$WORKSPACES")
+
+          invalid=$(jq -r '.[] | select(
+            (.ws | test("^[a-z0-9-]{1,40}$") | not)
+            or (.aws_account_id | type != "string" or (test("^[0-9]{12}$") | not))
+            or (.working_directory | type != "string" or (test("^(\\.|[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*)$") | not))
+            or (.pr_plan | IN("off", "auto", "approval") | not)
+          ) | .ws' <<<"$matrix" | paste -sd " " -)
+          [ -z "$invalid" ] || fail "Invalid workspace(s): $invalid. Need name ^[a-z0-9-]{1,40}\$, aws_account_id as 12-digit string, relative working_directory, pr_plan off|auto|approval"
+
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              main='[]'
+              pr=$(jq -c 'map(select(.pr_plan != "off"))' <<<"$matrix")
+              ;;
+            push | workflow_dispatch)
+              [ "$GITHUB_REF" = "refs/heads/main" ] || fail "tofu plan/apply only runs from refs/heads/main (got $GITHUB_REF)"
+              main=$matrix
+              pr='[]'
+              ;;
+            *)
+              fail "Unsupported event: $GITHUB_EVENT_NAME"
+              ;;
+          esac
+
+          echo "main=$main" >> "$GITHUB_OUTPUT"
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          jq . <<<"$matrix"
+
+  pr-plan:
+    needs: setup
+    if: ${{ needs.setup.outputs.pr != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.setup.outputs.pr) }}
+    environment: tf-${{ matrix.ws }}-pr
+    concurrency:
+      group: tofu-pr-${{ github.event.pull_request.number }}-${{ matrix.ws }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      WS: ${{ matrix.ws }}
+      WORKING_DIRECTORY: ${{ matrix.working_directory }}
+      RUN_PREFIX: runs/${{ matrix.ws }}/pr/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - &prepare
+        name: "Prepare OpenTofu"
+        env:
+          TOFU_STATE_PASSPHRASE: ${{ secrets.TOFU_STATE_PASSPHRASE }}
+        run: |
+          LC_ALL=C
+          if [ "${#TOFU_STATE_PASSPHRASE}" -lt 16 ]; then
+            echo "::error::Secret TOFU_STATE_PASSPHRASE is missing or shorter than 16 chars. Set it on this job's environment: gh secret set TOFU_STATE_PASSPHRASE --env <environment>, and pass it from the caller (see README)"
+            exit 1
+          fi
+          if [[ $TOFU_STATE_PASSPHRASE == *[\"\\\$\{\}]* || $TOFU_STATE_PASSPHRASE == *[^[:print:]]* ]]; then
+            echo '::error::TOFU_STATE_PASSPHRASE must be printable ASCII without " \ $ { } (generate with: openssl rand -base64 32)'
+            exit 1
+          fi
+
+          cat > "$RUNNER_TEMP/tofu.sh" <<'SCRIPT'
+          export TF_ENCRYPTION="$(cat <<HCL
+          key_provider "pbkdf2" "main" {
+            passphrase = "${TOFU_STATE_PASSPHRASE}"
+          }
+          method "aes_gcm" "main" {
+            keys = key_provider.pbkdf2.main
+          }
+          state {
+            method   = method.aes_gcm.main
+            enforced = true
+          }
+          plan {
+            method   = method.aes_gcm.main
+            enforced = true
+          }
+          HCL
+          )"
+          export TF_IN_AUTOMATION=1 TF_INPUT=0
+
+          tofu_init() {
+            tofu init -no-color \
+              -backend-config="bucket=$TOFU_STATE_BUCKET" \
+              -backend-config="key=$WS/terraform.tfstate" \
+              -backend-config="workspace_key_prefix=$WS/workspaces" \
+              -backend-config="region=$TOFU_STATE_REGION" \
+              -backend-config="use_lockfile=true"
+          }
+
+          render_plan() {
+            local file=$1 limit=$2 location=$3 size longest fence
+            size=$(( $(wc -c <"$file") ))
+            longest=$({ grep -oE '`+' "$file" || true; } | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')
+            fence=$(printf '%*s' "$((longest >= 3 ? longest + 1 : 3))" '' | tr ' ' '`')
+            echo "${fence}text"
+            head -c "$limit" "$file"
+            echo
+            echo "$fence"
+            if [ "$size" -gt "$limit" ]; then
+              echo
+              echo "> [!WARNING]"
+              echo "> Plan truncated: showing $limit of $size bytes. Full plan: \`$location\`"
+            fi
+          }
+          SCRIPT
+
+      - name: "Checkout"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - &setup-tofu
+        name: "Setup OpenTofu"
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ inputs.tofu_version }}
+          tofu_wrapper: false
+
+      - name: "Configure AWS credentials"
+        id: aws
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::${{ matrix.aws_account_id }}:role/tofu-${{ matrix.ws }}-pr-plan
+          role-session-name: tofu-${{ matrix.ws }}-pr-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ env.TOFU_STATE_REGION }}
+
+      - name: "Plan"
+        id: plan
+        env:
+          TOFU_STATE_PASSPHRASE: ${{ secrets.TOFU_STATE_PASSPHRASE }}
+        run: |
+          source "$RUNNER_TEMP/tofu.sh"
+          cd "$WORKING_DIRECTORY"
+          tofu_init 2>&1 | tee "$RUNNER_TEMP/init.log"
+          tofu plan -no-color -lock=false -out="$RUNNER_TEMP/tfplan" 2>&1 | tee "$RUNNER_TEMP/plan.log"
+          tofu show -no-color "$RUNNER_TEMP/tfplan" > "$RUNNER_TEMP/plan.txt"
+
+      - name: "Upload run record"
+        if: ${{ !cancelled() && steps.aws.outcome == 'success' }}
+        run: |
+          for f in init.log plan.log plan.txt; do
+            [ ! -f "$RUNNER_TEMP/$f" ] || aws s3 cp --no-progress "$RUNNER_TEMP/$f" "s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/$f"
+          done
+
+      - name: "Render PR comment"
+        if: ${{ !cancelled() }}
+        env:
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/comment"
+          {
+            echo "### OpenTofu plan: \`$WS\`"
+            echo
+            if [ "$PLAN_OUTCOME" = "success" ]; then
+              source "$RUNNER_TEMP/tofu.sh"
+              render_plan "$RUNNER_TEMP/plan.txt" 60000 "s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/plan.txt"
+            else
+              echo "Plan **$PLAN_OUTCOME**, see the run logs."
+            fi
+            echo
+            echo "<sub>[Run]($RUN_URL) · \`s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/\`</sub>"
+          } > "$RUNNER_TEMP/comment/$WS.md"
+          cat "$RUNNER_TEMP/comment/$WS.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Upload PR comment"
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tofu-pr-${{ matrix.ws }}
+          path: ${{ runner.temp }}/comment/${{ matrix.ws }}.md
+          retention-days: 7
+          if-no-files-found: ignore
+
+  pr-comment:
+    needs: [setup, pr-plan]
+    if: ${{ !cancelled() && needs.setup.outputs.pr != '[]' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: "Download PR comments"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tofu-pr-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/comments
+
+      - name: "Post sticky comments"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          shopt -s nullglob
+          for file in "$RUNNER_TEMP"/comments/*.md; do
+            ws=$(basename "$file" .md)
+            [[ $ws =~ ^[a-z0-9-]+$ ]] || { echo "::warning::Skipping unexpected file $file"; continue; }
+            marker="<!-- tofu-pr-plan:$ws -->"
+            body="$RUNNER_TEMP/body-$ws.md"
+            { echo "$marker"; cat "$file"; } > "$body"
+
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id")
+            id=${ids%%$'\n'*}
+            if [ -n "$id" ]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$body" --silent
+            else
+              gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F "body=@$body" --silent
+            fi
+          done
+
+  plan:
+    needs: setup
+    if: ${{ needs.setup.outputs.main != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.setup.outputs.main) }}
+    environment: tf-${{ matrix.ws }}-plan
+    concurrency:
+      group: tofu-${{ matrix.ws }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      WS: ${{ matrix.ws }}
+      AWS_ACCOUNT_ID: ${{ matrix.aws_account_id }}
+      WORKING_DIRECTORY: ${{ matrix.working_directory }}
+      TOFU_VERSION: ${{ inputs.tofu_version }}
+      RUN_PREFIX: runs/${{ matrix.ws }}/main/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - *prepare
+
+      - name: "Checkout"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - *setup-tofu
+
+      - name: "Configure AWS credentials"
+        id: aws
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::${{ matrix.aws_account_id }}:role/tofu-${{ matrix.ws }}-plan
+          role-session-name: tofu-${{ matrix.ws }}-plan-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ env.TOFU_STATE_REGION }}
+
+      - name: "Plan"
+        id: plan
+        env:
+          TOFU_STATE_PASSPHRASE: ${{ secrets.TOFU_STATE_PASSPHRASE }}
+        run: |
+          source "$RUNNER_TEMP/tofu.sh"
+          cd "$WORKING_DIRECTORY"
+          tofu_init 2>&1 | tee "$RUNNER_TEMP/init.log"
+
+          rc=0
+          tofu plan -no-color -lock-timeout=5m -detailed-exitcode -out=tfplan 2>&1 | tee "$RUNNER_TEMP/plan.log" || rc=$?
+          case "$rc" in
+            0) has_changes=false ;;
+            2) has_changes=true ;;
+            *) exit "$rc" ;;
+          esac
+          tofu show -no-color tfplan > "$RUNNER_TEMP/plan.txt"
+          echo "has_changes=$has_changes" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### OpenTofu plan: \`$WS\` (changes: $has_changes)"
+            echo
+            render_plan "$RUNNER_TEMP/plan.txt" 900000 "s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/plan.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Bundle"
+        id: bundle
+        env:
+          HAS_CHANGES: ${{ steps.plan.outputs.has_changes }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          bundle="$RUNNER_TEMP/bundle.tar.gz"
+          tar -czf "$bundle" --exclude=./.git -C "$GITHUB_WORKSPACE" .
+          sha256=$(sha256sum "$bundle" | cut -d' ' -f1)
+          key="$RUN_PREFIX/bundle.tar.gz"
+
+          jq -n \
+            --arg ws "$WS" --arg aws_account_id "$AWS_ACCOUNT_ID" --arg working_directory "$WORKING_DIRECTORY" \
+            --arg repository "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" \
+            --arg event "$GITHUB_EVENT_NAME" --arg actor "$GITHUB_ACTOR" --arg triggering_actor "$TRIGGERING_ACTOR" \
+            --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" --arg tofu_version "$TOFU_VERSION" \
+            --arg has_changes "$HAS_CHANGES" --arg bundle_key "$key" --arg bundle_sha256 "$sha256" \
+            --arg created_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '$ARGS.named' > "$RUNNER_TEMP/meta.json"
+
+          aws s3api put-object --bucket "$TOFU_STATE_BUCKET" --key "$key" --body "$bundle" --tagging "tofu-artifact=bundle" > /dev/null
+          mkdir -p "$RUNNER_TEMP/result"
+          cp "$RUNNER_TEMP/meta.json" "$RUNNER_TEMP/result/$WS.json"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: "Upload run record"
+        if: ${{ !cancelled() && steps.aws.outcome == 'success' }}
+        run: |
+          for f in init.log plan.log plan.txt meta.json; do
+            [ ! -f "$RUNNER_TEMP/$f" ] || aws s3 cp --no-progress "$RUNNER_TEMP/$f" "s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/$f"
+          done
+
+      - name: "Upload plan result"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tofu-plan-${{ matrix.ws }}
+          path: ${{ runner.temp }}/result/${{ matrix.ws }}.json
+          retention-days: 7
+          if-no-files-found: error
+
+  apply-matrix:
+    needs: [setup, plan]
+    if: ${{ !cancelled() && needs.setup.outputs.main != '[]' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      apply: ${{ steps.matrix.outputs.apply }}
+    steps:
+      - name: "Download plan results"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tofu-plan-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/results
+
+      - name: "Build apply matrix"
+        id: matrix
+        run: |
+          shopt -s nullglob
+          files=("$RUNNER_TEMP"/results/*.json)
+          [ "${#files[@]}" -gt 0 ] || { echo "apply=[]" >> "$GITHUB_OUTPUT"; exit 0; }
+
+          apply=$(jq -sc 'map(select(.has_changes == "true")
+            | select((.ws | test("^[a-z0-9-]+$"))
+              and (.bundle_sha256 | test("^[0-9a-f]{64}$"))
+              and (.bundle_key | startswith("runs/" + .ws + "/main/")))
+            | {ws, aws_account_id, working_directory, bundle_key, bundle_sha256})' "${files[@]}")
+          echo "apply=$apply" >> "$GITHUB_OUTPUT"
+          jq . <<<"$apply"
+
+  apply:
+    needs: apply-matrix
+    if: ${{ !cancelled() && needs.apply-matrix.outputs.apply != '[]' && needs.apply-matrix.outputs.apply != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.apply-matrix.outputs.apply) }}
+    environment: tf-${{ matrix.ws }}
+    concurrency:
+      group: tofu-${{ matrix.ws }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      id-token: write
+    env:
+      WS: ${{ matrix.ws }}
+      WORKING_DIRECTORY: ${{ matrix.working_directory }}
+      BUNDLE_KEY: ${{ matrix.bundle_key }}
+      BUNDLE_SHA256: ${{ matrix.bundle_sha256 }}
+      RUN_PREFIX: runs/${{ matrix.ws }}/main/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - *prepare
+
+      - *setup-tofu
+
+      - name: "Configure AWS credentials"
+        id: aws
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::${{ matrix.aws_account_id }}:role/tofu-${{ matrix.ws }}-apply
+          role-session-name: tofu-${{ matrix.ws }}-apply-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ env.TOFU_STATE_REGION }}
+
+      - name: "Download and verify bundle"
+        run: |
+          bundle="$RUNNER_TEMP/bundle.tar.gz"
+          aws s3 cp --no-progress "s3://$TOFU_STATE_BUCKET/$BUNDLE_KEY" "$bundle"
+          echo "$BUNDLE_SHA256  $bundle" | sha256sum -c - || {
+            echo "::error::Bundle sha256 mismatch for s3://$TOFU_STATE_BUCKET/$BUNDLE_KEY, refusing to apply"
+            exit 1
+          }
+          tar -xzf "$bundle" -C "$GITHUB_WORKSPACE"
+
+      - name: "Apply"
+        id: apply
+        env:
+          TOFU_STATE_PASSPHRASE: ${{ secrets.TOFU_STATE_PASSPHRASE }}
+        run: |
+          source "$RUNNER_TEMP/tofu.sh"
+          cd "$WORKING_DIRECTORY"
+          tofu apply -no-color -lock-timeout=5m tfplan 2>&1 | tee "$RUNNER_TEMP/apply.log"
+
+      - name: "Upload run record"
+        if: ${{ !cancelled() && steps.aws.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENVIRONMENT: tf-${{ matrix.ws }}
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          approvals=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            --jq '[.[] | select(any(.environments[]; .name == env.ENVIRONMENT)) | {user: .user.login, state, comment}]') \
+            || { echo "::warning::Could not read approvals"; approvals=null; }
+
+          jq -n \
+            --arg ws "$WS" --arg environment "$ENVIRONMENT" --arg repository "$GITHUB_REPOSITORY" \
+            --arg sha "$GITHUB_SHA" --arg actor "$GITHUB_ACTOR" --arg triggering_actor "$TRIGGERING_ACTOR" \
+            --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg bundle_key "$BUNDLE_KEY" --arg bundle_sha256 "$BUNDLE_SHA256" --arg outcome "$APPLY_OUTCOME" \
+            --arg finished_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson approvals "$approvals" \
+            '$ARGS.named' > "$RUNNER_TEMP/apply-meta.json"
+
+          for f in apply.log apply-meta.json; do
+            [ ! -f "$RUNNER_TEMP/$f" ] || aws s3 cp --no-progress "$RUNNER_TEMP/$f" "s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/$f"
+          done
