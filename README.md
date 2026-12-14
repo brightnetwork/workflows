@@ -67,6 +67,6 @@ Runs on `main` are serialized per workspace (`tofu-<ws>` concurrency group); PR 
 ### Security model
 
 - AWS access through OIDC only. Roles trust this workflow file on `main` (`job_workflow_ref`), the repository and the environment; plan and apply roles also require `ref = refs/heads/main`. PR plans get a read-only role that cannot take the state lock or write `main` run records.
-- Apply needs a reviewer on `tf-<ws>` (no self-review, no admin bypass) and only applies the exact bundle that was planned (sha256 passed between jobs through GitHub, not S3).
+- Apply needs a reviewer on `tf-<ws>` (any approver, including whoever merged; no admin bypass) and only applies the exact bundle that was planned (sha256 passed between jobs through GitHub, not S3).
 - The state bucket only holds ciphertext: the passphrase lives in GitHub environment secrets and never reaches AWS.
 - PR comments are posted by a separate job with `pull-requests: write` and no AWS access.
