@@ -30,14 +30,21 @@ jobs:
       workspaces: '{"tools": {"aws_account_id": "661775865243", "working_directory": "."}}'
     secrets:
       TOFU_STATE_PASSPHRASE: ${{ secrets.TOFU_STATE_PASSPHRASE }}
+      TOFU_SECRET_VARS: ${{ secrets.TOFU_SECRET_VARS }} # optional
+      TOFU_MODULES_SSH_KEY: ${{ secrets.TOFU_MODULES_SSH_KEY }} # optional
 ```
 
 Inputs:
 
-- `workspaces` (required): JSON object `<ws> -> {aws_account_id, working_directory}`. `<ws>` matches `^[a-z0-9-]{1,40}$`, `aws_account_id` is a 12-digit string, `working_directory` is relative (default `.`).
+- `workspaces` (required): JSON object `<ws> -> {aws_account_id, working_directory, var_file}`. `<ws>` matches `^[a-z0-9-]{1,40}$`, `aws_account_id` is a 12-digit string, `working_directory` is relative (default `.`), `var_file` is an optional `.tfvars` path relative to `working_directory`, passed to every plan of that workspace (non-secret per-workspace values).
 - `tofu_version`: exact OpenTofu version (default pinned in the workflow).
 
-The secret only exists in the `tf-<ws>*` environments, but GitHub still requires the caller to pass it by name: each job then reads the value of its own environment.
+Optional secrets:
+
+- `TOFU_SECRET_VARS`: tfvars content for sensitive variables, set on each `tf-<ws>*` environment like the passphrase. Written outside the checkout and passed with `-var-file` to plans only; the encrypted plan carries the values to apply. Declare those variables `sensitive = true` so plan output masks them.
+- `TOFU_MODULES_SSH_KEY`: private key of a read-only deploy key, for `git@github.com:...` module sources (repo or environment secret). Used by `tofu init` in plan jobs only; modules travel to apply inside the bundle.
+
+The passphrase secret only exists in the `tf-<ws>*` environments, but GitHub still requires the caller to pass it by name: each job then reads the value of its own environment.
 
 The OpenTofu code declares an empty `backend "s3" {}` and no `encryption` block: backend (bucket, key, region, S3 lockfile) and encryption (pbkdf2 + aes_gcm, state and plan enforced, via `TF_ENCRYPTION`) are injected by the workflow.
 
