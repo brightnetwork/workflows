@@ -189,10 +189,33 @@ jobs:
             printf '%s\n' "$TOFU_SECRET_VARS" > "$RUNNER_TEMP/secret.tfvars"
           fi
           if [ -n "$TOFU_MODULES_SSH_KEY" ]; then
-            mkdir -p "$RUNNER_TEMP/ssh"
-            printf '%s\n' "$TOFU_MODULES_SSH_KEY" > "$RUNNER_TEMP/ssh/id"
-            echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/ssh/known_hosts"
-            echo "GIT_SSH_COMMAND=ssh -i $RUNNER_TEMP/ssh/id -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/ssh/known_hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
+            ssh_dir="$RUNNER_TEMP/ssh"
+            mkdir -p "$ssh_dir/keys"
+            echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$ssh_dir/known_hosts"
+            ssh_opts="-o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
+            if grep -q '^repo: ' <<<"$TOFU_MODULES_SSH_KEY"; then
+              awk -v dir="$ssh_dir/keys" '
+                /^repo: / {
+                  if ($2 !~ /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/) { print "invalid repo line: " $0 > "/dev/stderr"; exit 1 }
+                  name = $2; sub("/", "__", name); file = dir "/" name; next
+                }
+                file != "" { print > file }
+              ' <<<"$TOFU_MODULES_SSH_KEY"
+              : > "$ssh_dir/config"
+              : > "$ssh_dir/gitconfig"
+              for key in "$ssh_dir"/keys/*; do
+                repo=$(basename "$key"); repo=${repo/__//}
+                alias="github-${repo//\//-}"
+                printf 'Host %s\n  HostName github.com\n  HostKeyAlias github.com\n  User git\n  IdentityFile %s\n' "$alias" "$key" >> "$ssh_dir/config"
+                git config -f "$ssh_dir/gitconfig" --add "url.ssh://git@$alias/$repo.git.insteadOf" "ssh://git@github.com/$repo.git"
+                git config -f "$ssh_dir/gitconfig" --add "url.ssh://git@$alias/$repo.git.insteadOf" "git@github.com:$repo.git"
+              done
+              echo "GIT_SSH_COMMAND=ssh -F $ssh_dir/config $ssh_opts" >> "$GITHUB_ENV"
+              echo "GIT_CONFIG_GLOBAL=$ssh_dir/gitconfig" >> "$GITHUB_ENV"
+            else
+              printf '%s\n' "$TOFU_MODULES_SSH_KEY" > "$ssh_dir/keys/default"
+              echo "GIT_SSH_COMMAND=ssh -i $ssh_dir/keys/default $ssh_opts" >> "$GITHUB_ENV"
+            fi
           fi
 
       - name: "Checkout"
