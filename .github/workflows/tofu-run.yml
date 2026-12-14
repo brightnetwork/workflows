@@ -357,7 +357,7 @@ jobs:
             --arg created_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             '$ARGS.named' > "$RUNNER_TEMP/meta.json"
 
-          aws s3 cp --no-progress "$bundle" "s3://$TOFU_STATE_BUCKET/$key"
+          aws s3api put-object --bucket "$TOFU_STATE_BUCKET" --key "$key" --body "$bundle" --tagging "tofu-artifact=bundle" > /dev/null
           mkdir -p "$RUNNER_TEMP/result"
           cp "$RUNNER_TEMP/meta.json" "$RUNNER_TEMP/result/$WS.json"
           echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
