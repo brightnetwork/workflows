@@ -105,6 +105,7 @@ jobs:
       group: tofu-pr-${{ github.event.pull_request.number }}-${{ matrix.ws }}
       cancel-in-progress: true
     permissions:
+      actions: read
       contents: read
       id-token: write
     env:
@@ -175,6 +176,124 @@ jobs:
               echo "> [!WARNING]"
               echo "> Plan truncated: showing $limit of $size bytes. Full plan: \`$location\`"
             fi
+          }
+
+          render_summary() {
+            local json=$1 txt=$2 budget=$3 detail_url=$4 blocks out key n category address imported icon label body fence longest
+            blocks=$(mktemp -d)
+            out="$blocks/out.md"
+            : > "$blocks/index"
+            awk -v dir="$blocks" '
+              !inblock && /^  # / && !/^  # \(/ && !/^  # Warning/ {
+                key = substr($0, 5)
+                sub(/ (will be|must be|has moved to|is tainted|will no longer be|has been deleted) .*$/, "", key)
+                n++; file = dir "/" n ".txt"; inblock = 1
+                printf "%s\t%d\n", key, n >> (dir "/index")
+                next
+              }
+              inblock && /^  # / { next }
+              inblock {
+                line = $0
+                lead = line; sub(/[^ ].*$/, "", lead); rest = substr(line, length(lead) + 1)
+                if (rest ~ /^[-+~<\/]+ /) {
+                  sign = rest; sub(/ .*$/, "", sign); rest = substr(rest, length(sign) + 1)
+                  line = sign substr(lead, 3) rest
+                } else {
+                  sub(/^  /, "", line)
+                }
+                print line > file
+                if ($0 == "    }") { inblock = 0; close(file) }
+              }
+            ' "$txt"
+
+            jq -r '
+              def kind:
+                .change.actions as $a
+                | if $a == ["create"] then "create"
+                  elif $a == ["update"] then "update"
+                  elif $a == ["delete"] then "destroy"
+                  elif ($a | index("delete")) and ($a | index("create")) then "replace"
+                  elif $a == ["forget"] then "forget"
+                  elif .change.importing then "import"
+                  elif .previous_address then "move"
+                  else empty end;
+              .resource_changes[]? | select(.mode == "managed")
+              | [kind, .address + (if .deposed then " (deposed object \(.deposed))" else "" end), (if .change.importing then "1" else "0" end), (.previous_address // "")]
+              | @tsv
+            ' "$json" > "$blocks/changes.tsv"
+
+            html() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' <<<"$1"; }
+
+            {
+              summary=$(grep -m1 -E '^(Plan:|No changes\.)' "$txt" || true)
+              [ -n "$summary" ] || summary="No resource changes."
+              echo "**${summary}**"
+              echo
+            } > "$out"
+
+            for category in destroy replace create update forget move import; do
+              awk -F'\t' -v c="$category" '$1 == c' "$blocks/changes.tsv" > "$blocks/$category.tsv"
+              [ -s "$blocks/$category.tsv" ] || continue
+              count=$(wc -l < "$blocks/$category.tsv" | tr -d ' ')
+              case "$category" in
+                destroy) icon="🔴"; label="Destroy" ;;
+                replace) icon="🔁"; label="Replace" ;;
+                create) icon="🟢"; label="Create" ;;
+                update) icon="🟡"; label="Update in place" ;;
+                forget) icon="⚪"; label="Forget (removed from state, kept in the cloud)" ;;
+                move) icon="➡️"; label="Move" ;;
+                import) icon="📥"; label="Import only (no change)" ;;
+              esac
+
+              if [ "$category" = import ] || [ "$category" = move ]; then
+                {
+                  echo "<details><summary>$icon <b>$label</b> · $count</summary>"
+                  echo
+                  while IFS=$'\t' read -r _ address _ previous; do
+                    if [ "$category" = move ]; then
+                      echo "- \`$previous\` → \`$address\`"
+                    else
+                      echo "- \`$address\`"
+                    fi
+                  done < "$blocks/$category.tsv"
+                  echo
+                  echo "</details>"
+                  echo
+                } >> "$out"
+                continue
+              fi
+
+              echo "$icon **$label** · $count" >> "$out"
+              echo >> "$out"
+              while IFS=$'\t' read -r _ address imported _; do
+                n=$(awk -F'\t' -v k="$address" '$1 == k { print $2; exit }' "$blocks/index")
+                tag=""
+                [ "$imported" = 1 ] && tag=" 📥"
+                body="$blocks/$n.txt"
+                if [ -n "$n" ] && [ -s "$body" ] && [ $(( $(wc -c < "$out") + $(wc -c < "$body") + 400 )) -lt "$budget" ]; then
+                  longest=$({ grep -oE '`+' "$body" || true; } | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')
+                  fence=$(printf '%*s' "$((longest >= 3 ? longest + 1 : 3))" '' | tr ' ' '`')
+                  {
+                    echo "<details><summary><code>$(html "$address")</code>$tag</summary>"
+                    echo
+                    echo "${fence}diff"
+                    cat "$body"
+                    echo "$fence"
+                    echo
+                    echo "</details>"
+                  } >> "$out"
+                else
+                  echo "- <code>$(html "$address")</code>$tag (diff in the [full plan]($detail_url))" >> "$out"
+                fi
+              done < "$blocks/$category.tsv"
+              echo >> "$out"
+            done
+
+            outputs=$(jq -r '[.output_changes // {} | to_entries[] | select(.value.actions != ["no-op"]) | "`\(.key)` (\(.value.actions | join("/")))"] | join(", ")' "$json")
+            [ -z "$outputs" ] || printf 'Outputs: %s\n\n' "$outputs" >> "$out"
+
+            cat "$out"
+            rm -rf "$blocks"
           }
           SCRIPT
 
@@ -249,6 +368,7 @@ jobs:
           tofu_init 2>&1 | tee "$RUNNER_TEMP/init.log"
           tofu plan -no-color -lock=false "${var_args[@]}" -out="$RUNNER_TEMP/tfplan" 2>&1 | tee "$RUNNER_TEMP/plan.log"
           tofu show -no-color "$RUNNER_TEMP/tfplan" > "$RUNNER_TEMP/plan.txt"
+          tofu show -json "$RUNNER_TEMP/tfplan" > "$RUNNER_TEMP/plan.json"
 
       - name: "Upload run record"
         if: ${{ !cancelled() && steps.aws.outcome == 'success' }}
@@ -257,26 +377,74 @@ jobs:
             [ ! -f "$RUNNER_TEMP/$f" ] || aws s3 cp --no-progress "$RUNNER_TEMP/$f" "s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/$f"
           done
 
+      - name: "Pending main apply"
+        id: pending
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          workflow=${GITHUB_WORKFLOW_REF%%@*}
+          workflow=${workflow##*/}
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?branch=main&status=waiting&per_page=20" \
+            --jq '.workflow_runs[] | "\(.id) \(.html_url)"') || { echo "::warning::Could not list waiting runs"; exit 0; }
+          while read -r id url; do
+            [ -n "$id" ] || continue
+            environments=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/pending_deployments" --jq '.[].environment.name') || continue
+            if grep -qx "tf-$WS" <<<"$environments"; then
+              echo "url=$url" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done <<<"$runs"
+
+      - name: "Upload full plan"
+        id: plan-artifact
+        if: ${{ !cancelled() && steps.plan.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tofu-pr-plan-${{ matrix.ws }}-txt
+          path: ${{ runner.temp }}/plan.txt
+          retention-days: 7
+
       - name: "Render PR comment"
         if: ${{ !cancelled() }}
         env:
           PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          PENDING_URL: ${{ steps.pending.outputs.url }}
+          PLAN_URL: ${{ steps.plan-artifact.outputs.artifact-url }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          source "$RUNNER_TEMP/tofu.sh"
           mkdir -p "$RUNNER_TEMP/comment"
           {
             echo "### OpenTofu plan: \`$WS\`"
             echo
+            if [ -n "$PENDING_URL" ]; then
+              echo "> [!WARNING]"
+              echo "> main has an apply waiting for approval ([run]($PENDING_URL)). This plan includes its changes, not only this PR's."
+              echo
+            fi
             if [ "$PLAN_OUTCOME" = "success" ]; then
-              source "$RUNNER_TEMP/tofu.sh"
-              render_plan "$RUNNER_TEMP/plan.txt" 60000 "s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/plan.txt"
+              render_summary "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/plan.txt" 55000 "$RUN_URL"
             else
-              echo "Plan **$PLAN_OUTCOME**, see the run logs."
+              echo "Plan **$PLAN_OUTCOME**, see the [run logs]($RUN_URL)."
             fi
             echo
-            echo "<sub>[Run]($RUN_URL) · \`s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/\`</sub>"
+            links="[Run]($RUN_URL)"
+            [ -z "$PLAN_URL" ] || links="$links · [Full plan]($PLAN_URL)"
+            echo "<sub>${HEAD_SHA:0:7} · $links · \`s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/\`</sub>"
           } > "$RUNNER_TEMP/comment/$WS.md"
-          cat "$RUNNER_TEMP/comment/$WS.md" >> "$GITHUB_STEP_SUMMARY"
+          {
+            cat "$RUNNER_TEMP/comment/$WS.md"
+            if [ "$PLAN_OUTCOME" = "success" ]; then
+              echo
+              echo "<details><summary>Full plan</summary>"
+              echo
+              render_plan "$RUNNER_TEMP/plan.txt" 900000 "s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/plan.txt"
+              echo
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: "Upload PR comment"
         if: ${{ !cancelled() }}
@@ -385,12 +553,20 @@ jobs:
             *) exit "$rc" ;;
           esac
           tofu show -no-color tfplan > "$RUNNER_TEMP/plan.txt"
+          tofu show -json tfplan > "$RUNNER_TEMP/plan.json"
           echo "has_changes=$has_changes" >> "$GITHUB_OUTPUT"
 
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
           {
             echo "### OpenTofu plan: \`$WS\` (changes: $has_changes)"
             echo
-            render_plan "$RUNNER_TEMP/plan.txt" 900000 "s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/plan.txt"
+            render_summary "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/plan.txt" 600000 "$run_url"
+            echo
+            echo "<details><summary>Full plan</summary>"
+            echo
+            render_plan "$RUNNER_TEMP/plan.txt" 300000 "s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/plan.txt"
+            echo
+            echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: "Bundle"
