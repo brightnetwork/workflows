@@ -42,7 +42,14 @@ Inputs:
 Optional secrets:
 
 - `TOFU_SECRET_VARS`: tfvars content for sensitive variables, set on each `tf-<ws>*` environment like the passphrase. Written outside the checkout and passed with `-var-file` to plans only; the encrypted plan carries the values to apply. Declare those variables `sensitive = true` so plan output masks them.
-- `TOFU_MODULES_SSH_KEY`: private key of a read-only deploy key, for `git@github.com:...` module sources (repo or environment secret). Used by `tofu init` in plan jobs only; modules travel to apply inside the bundle.
+- `TOFU_MODULES_SSH_KEY`: private key of a read-only deploy key, for `git@github.com:...` module sources (repo or environment secret). Used by `tofu init` in plan jobs only; modules travel to apply inside the bundle. A deploy key only opens one repository: for several, put one key per repository, each preceded by a `repo: <owner>/<name>` line:
+
+  ```
+  repo: brightnetwork/terraform-modules
+  <terraform-modules deploy key, OpenSSH private key format>
+  repo: brightnetwork/terraform-fivetran
+  <terraform-fivetran deploy key, OpenSSH private key format>
+  ```
 
 The passphrase secret only exists in the `tf-<ws>*` environments, but GitHub still requires the caller to pass it by name: each job then reads the value of its own environment.
 
