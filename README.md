@@ -36,7 +36,7 @@ jobs:
 
 Inputs:
 
-- `workspaces` (required): JSON object `<ws> -> {aws_account_id, working_directory, var_file}`. `<ws>` matches `^[a-z0-9-]{1,40}$`, `aws_account_id` is a 12-digit string, `working_directory` is relative (default `.`), `var_file` is an optional `.tfvars` path relative to `working_directory`, passed to every plan of that workspace (non-secret per-workspace values).
+- `workspaces` (required): JSON object `<ws> -> {aws_account_id, working_directory, var_file, branch}`. `<ws>` matches `^[a-z0-9-]{1,40}$`, `aws_account_id` is a 12-digit string, `working_directory` is relative (default `.`), `var_file` is an optional `.tfvars` path relative to `working_directory`, passed to every plan of that workspace (non-secret per-workspace values), `branch` is the branch the workspace plans and applies from (default `main`), e.g. `staging` for a staging workspace.
 - `tofu_version`: exact OpenTofu version (default pinned in the workflow).
 
 Optional secrets:
@@ -57,10 +57,10 @@ The OpenTofu code declares an empty `backend "s3" {}` and no `encryption` block:
 
 ### Events
 
-- `pull_request`: for workspaces with PR plans enabled, `tofu plan -lock=false` in environment `tf-<ws>-pr` with role `tofu-<ws>-pr-plan`, then one comment per workspace, posted with `brightnetwork/add-gh-comment` (replaced on each run): resources grouped by action (destroy, replace, create, update, import) with each diff collapsible, a warning when `main` has an apply waiting for approval on that workspace (its changes show up in the PR plan too), and a link to the full plan artifact. Plan and logs go to `runs/<ws>/pr/<run_id>-<attempt>/`.
-- `push` to `main` / `workflow_dispatch` (refused outside `main`): `plan` in `tf-<ws>-plan` (role `tofu-<ws>-plan`) uploads the checkout, `.terraform` and the encrypted `tfplan` as `runs/<ws>/main/<run_id>-<attempt>/bundle.tar.gz`, with `plan.txt`, logs and `meta.json`. If there are changes, `apply` waits for approval on `tf-<ws>`, checks the bundle sha256 against the plan job's value, runs `tofu apply tfplan` with role `tofu-<ws>-apply` and records the log and approvers (`apply-meta.json`).
+- `pull_request`: for workspaces with PR plans enabled whose `branch` is the PR's base branch, `tofu plan -lock=false` in environment `tf-<ws>-pr` with role `tofu-<ws>-pr-plan`, then one comment per workspace, posted with `brightnetwork/add-gh-comment` (replaced on each run): resources grouped by action (destroy, replace, create, update, import) with each diff collapsible, a warning when that branch has an apply waiting for approval on that workspace (its changes show up in the PR plan too), and a link to the full plan artifact. Plan and logs go to `runs/<ws>/pr/<run_id>-<attempt>/`.
+- `push` / `workflow_dispatch`: only the workspaces whose `branch` is the pushed branch (refused if none). `plan` in `tf-<ws>-plan` (role `tofu-<ws>-plan`) uploads the checkout, `.terraform` and the encrypted `tfplan` as `runs/<ws>/main/<run_id>-<attempt>/bundle.tar.gz`, with `plan.txt`, logs and `meta.json`. If there are changes, `apply` waits for approval on `tf-<ws>`, checks the bundle sha256 against the plan job's value, runs `tofu apply tfplan` with role `tofu-<ws>-apply` and records the log and approvers (`apply-meta.json`).
 
-Runs on `main` are serialized per workspace (`tofu-<ws>` concurrency group); PR plans are cancelled by newer pushes to the same PR.
+Plan/apply runs are serialized per workspace (`tofu-<ws>` concurrency group); PR plans are cancelled by newer pushes to the same PR.
 
 ### Per-repo setup
 
