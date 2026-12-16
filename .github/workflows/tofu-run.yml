@@ -284,6 +284,7 @@ jobs:
                     echo "$fence"
                     echo
                     echo "</details>"
+                    echo
                   } >> "$out"
                 else
                   echo "- <code>$(html "$address")</code>$tag (diff in the [full plan]($detail_url))" >> "$out"
