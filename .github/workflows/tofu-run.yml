@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       workspaces:
-        description: 'JSON map: workspace -> {"aws_account_id": "...", "working_directory": ".", "var_file": "..."}'
+        description: 'JSON map: workspace -> {"aws_account_id": "...", "working_directory": ".", "var_file": "...", "branch": "main"}'
         required: true
         type: string
       tofu_version:
@@ -60,6 +60,7 @@ jobs:
             aws_account_id: .value.aws_account_id,
             working_directory: (.value.working_directory // "."),
             var_file: (.value.var_file // ""),
+            branch: (.value.branch // "main"),
             pr_plan: ($modes[.key] // "off")
           })' <<<"$WORKSPACES")
 
@@ -68,18 +69,19 @@ jobs:
             or (.aws_account_id | type != "string" or (test("^[0-9]{12}$") | not))
             or (.working_directory | type != "string" or (test("^(\\.|[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*)$") | not))
             or (.var_file | type != "string" or (. != "" and (test("^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*\\.tfvars$") | not)))
+            or (.branch | type != "string" or (test("^[A-Za-z0-9_-][A-Za-z0-9._/-]{0,99}$") | not))
             or (.pr_plan | IN("off", "auto", "approval") | not)
           ) | .ws' <<<"$matrix" | paste -sd " " -)
-          [ -z "$invalid" ] || fail "Invalid workspace(s): $invalid. Need name ^[a-z0-9-]{1,40}\$, aws_account_id as 12-digit string, relative working_directory, var_file empty or a relative .tfvars path, pr_plan off|auto|approval"
+          [ -z "$invalid" ] || fail "Invalid workspace(s): $invalid. Need name ^[a-z0-9-]{1,40}\$, aws_account_id as 12-digit string, relative working_directory, var_file empty or a relative .tfvars path, branch a branch name, pr_plan off|auto|approval"
 
           case "$GITHUB_EVENT_NAME" in
             pull_request)
               main='[]'
-              pr=$(jq -c 'map(select(.pr_plan != "off"))' <<<"$matrix")
+              pr=$(jq -c --arg base "$GITHUB_BASE_REF" 'map(select(.pr_plan != "off" and .branch == $base))' <<<"$matrix")
               ;;
             push | workflow_dispatch)
-              [ "$GITHUB_REF" = "refs/heads/main" ] || fail "tofu plan/apply only runs from refs/heads/main (got $GITHUB_REF)"
-              main=$matrix
+              main=$(jq -c --arg ref "$GITHUB_REF" 'map(select("refs/heads/" + .branch == $ref))' <<<"$matrix")
+              [ "$main" != "[]" ] || fail "No workspace runs from $GITHUB_REF (each workspace runs from its branch, default main)"
               pr='[]'
               ;;
             *)
@@ -110,6 +112,7 @@ jobs:
       id-token: write
     env:
       WS: ${{ matrix.ws }}
+      BRANCH: ${{ matrix.branch }}
       WORKING_DIRECTORY: ${{ matrix.working_directory }}
       VAR_FILE: ${{ matrix.var_file }}
       RUN_PREFIX: runs/${{ matrix.ws }}/pr/${{ github.run_id }}-${{ github.run_attempt }}
@@ -377,7 +380,7 @@ jobs:
             [ ! -f "$RUNNER_TEMP/$f" ] || aws s3 cp --no-progress "$RUNNER_TEMP/$f" "s3://$TOFU_STATE_BUCKET/$RUN_PREFIX/$f"
           done
 
-      - name: "Pending main apply"
+      - name: "Pending apply"
         id: pending
         if: ${{ !cancelled() }}
         env:
@@ -385,7 +388,7 @@ jobs:
         run: |
           workflow=${GITHUB_WORKFLOW_REF%%@*}
           workflow=${workflow##*/}
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?branch=main&status=waiting&per_page=20" \
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?branch=$BRANCH&status=waiting&per_page=20" \
             --jq '.workflow_runs[] | "\(.id) \(.html_url)"') || { echo "::warning::Could not list waiting runs"; exit 0; }
           while read -r id url; do
             [ -n "$id" ] || continue
@@ -421,7 +424,7 @@ jobs:
             echo
             if [ -n "$PENDING_URL" ]; then
               echo "> [!WARNING]"
-              echo "> main has an apply waiting for approval ([run]($PENDING_URL)). This plan includes its changes, not only this PR's."
+              echo "> \`$BRANCH\` has an apply waiting for approval ([run]($PENDING_URL)). This plan includes its changes, not only this PR's."
               echo
             fi
             if [ "$PLAN_OUTCOME" = "success" ]; then
